@@ -1,12 +1,15 @@
+"""Rich formatting helpers for displaying messages and prompts in notebooks."""
+
+import json
+
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
-import json
 
 console = Console()
 
 def format_message_content(message):
-    """Convert message content to displayable string"""
+    """Convert message content to a displayable string."""
     parts = []
     tool_calls_processed = False
     
@@ -37,7 +40,7 @@ def format_message_content(message):
 
 
 def format_messages(messages):
-    """Format and display a list of messages with Rich formatting"""
+    """Format and display a list of messages with Rich formatting."""
     for m in messages:
         msg_type = m.__class__.__name__.replace('Message', '')
         content = format_message_content(m)
@@ -53,14 +56,13 @@ def format_messages(messages):
 
 
 def format_message(messages):
-    """Alias for format_messages for backward compatibility"""
+    """Alias for format_messages for backward compatibility."""
     return format_messages(messages)
 
 
 def show_prompt(prompt_text: str, title: str = "Prompt", border_style: str = "blue"):
-    """
-    Display a prompt with rich formatting and XML tag highlighting.
-    
+    """Display a prompt with rich formatting and XML tag highlighting.
+
     Args:
         prompt_text: The prompt string to display
         title: Title for the panel (default: "Prompt")
