@@ -1,89 +1,111 @@
+"""Full multi-agent research system.
 
-"""
-Full Multi-Agent Research System
-
-This module integrates all components of the research system:
-- User clarification and scoping
-- Research brief generation  
-- Multi-agent research coordination
-- Final report generation
-
-The system orchestrates the complete research workflow from initial user
-input through final report delivery.
+Integrates all phases of the deep research workflow:
+1. User clarification and scoping.
+2. Research brief generation.
+3. Parallel multi-agent research supervision.
+4. Source-grounded final report generation with citation verification logging.
 """
 
-from langchain_core.messages import HumanMessage
-from langgraph.graph import StateGraph, START, END
+from __future__ import annotations
 
-from deep_research_from_scratch.utils import get_today_str
-from deep_research_from_scratch.prompts import final_report_generation_prompt
-from deep_research_from_scratch.state_scope import AgentState, AgentInputState
-from deep_research_from_scratch.research_agent_scope import clarify_with_user, write_research_brief
+import logging
+from typing import Any
+
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+
+from deep_research_from_scratch.config import ResearchConfig, get_chat_model
 from deep_research_from_scratch.multi_agent_supervisor import supervisor_agent
+from deep_research_from_scratch.prompts import final_report_generation_prompt
+from deep_research_from_scratch.research_agent_scope import (
+    clarify_with_user,
+    write_research_brief,
+)
+from deep_research_from_scratch.state_scope import AgentInputState, AgentState
+from deep_research_from_scratch.utils import (
+    extract_text_content,
+    extract_urls,
+    get_today_str,
+    validate_citations,
+)
 
-# ===== Config =====
+logger = logging.getLogger(__name__)
 
-from langchain.chat_models import init_chat_model
-# Primary: Google Gemini | Alternatives: "openai:gpt-4.1", "anthropic:claude-sonnet-4-20250514"
-writer_model = init_chat_model(model="gemini-3.1-flash-lite", model_provider="google_genai", temperature=0.0, max_tokens=32000)
+# Optional module-level override (lazy-initialized when None; patchable in tests).
+writer_model: Any = None
+
+
+def _get_writer_model() -> Any:
+    """Return the final report writer model, initializing lazily."""
+    global writer_model
+    if writer_model is None:
+        cfg = ResearchConfig.from_env()
+        writer_model = get_chat_model(cfg.writer_model, max_tokens=cfg.max_tokens)
+    return writer_model
+
 
 # ===== FINAL REPORT GENERATION =====
 
-from deep_research_from_scratch.state_scope import AgentState
 
-async def final_report_generation(state: AgentState):
-    """
-    Final report generation node.
-
-    Synthesizes all research findings into a comprehensive final report
-    """
-
+async def final_report_generation(state: AgentState) -> dict[str, Any]:
+    """Synthesize all research findings into a comprehensive final report."""
     notes = state.get("notes", [])
-
     findings = "\n".join(notes)
 
-    final_report_prompt = final_report_generation_prompt.format(
+    prompt = final_report_generation_prompt.format(
         research_brief=state.get("research_brief", ""),
         findings=findings,
-        date=get_today_str()
+        date=get_today_str(),
     )
 
-    final_report = await writer_model.ainvoke([HumanMessage(content=final_report_prompt)])
+    final_report = await _get_writer_model().ainvoke([HumanMessage(content=prompt)])
+    report_text = extract_text_content(final_report.content)
 
-    report_text = final_report.content
-    if isinstance(report_text, list):
-        parts = []
-        for part in report_text:
-            if isinstance(part, str):
-                parts.append(part)
-            elif hasattr(part, "text"):
-                parts.append(part.text)
-            elif isinstance(part, dict) and "text" in part:
-                parts.append(part["text"])
-            elif hasattr(part, "get"):
-                parts.append(part.get("text", ""))
-        report_text = "".join(parts)
+    known_urls = extract_urls("\n".join(state.get("raw_notes", [])) + "\n" + findings)
+    if known_urls or report_text:
+        validation = validate_citations(report_text, known_urls)
+        logger.info(
+            "Report generated: cited=%d verified=%d unverified=%d verification_rate=%.2f has_sources=%s",
+            len(validation["cited_urls"]),
+            len(validation["verified_urls"]),
+            len(validation["unverified_urls"]),
+            validation["verification_rate"],
+            validation["has_sources_section"],
+        )
 
     return {
-        "final_report": report_text, 
-        "messages": ["Here is the final report: " + report_text],
+        "final_report": report_text,
+        "messages": [AIMessage(content="Here is the final report: " + report_text)],
     }
 
+
 # ===== GRAPH CONSTRUCTION =====
-# Build the overall workflow
-deep_researcher_builder = StateGraph(AgentState, input_schema=AgentInputState)
 
-# Add workflow nodes
-deep_researcher_builder.add_node("clarify_with_user", clarify_with_user)
-deep_researcher_builder.add_node("write_research_brief", write_research_brief)
-deep_researcher_builder.add_node("supervisor_subgraph", supervisor_agent)
-deep_researcher_builder.add_node("final_report_generation", final_report_generation)
 
-# Add workflow edges
-deep_researcher_builder.add_edge(START, "clarify_with_user")
-deep_researcher_builder.add_edge("write_research_brief", "supervisor_subgraph")
-deep_researcher_builder.add_edge("supervisor_subgraph", "final_report_generation")
-deep_researcher_builder.add_edge("final_report_generation", END)
+def build_full_graph(checkpointer: Any = None) -> Any:
+    """Build and compile the end-to-end deep research workflow.
 
-# Compile the full workflow
-agent = deep_researcher_builder.compile()
+    Args:
+        checkpointer: Optional LangGraph checkpointer (e.g., ``MemorySaver`` or
+            ``SqliteSaver``) for resuming interrupted research sessions.
+            Leave as ``None`` when deploying to LangGraph Platform/Studio.
+
+    Returns:
+        Compiled LangGraph workflow.
+    """
+    builder = StateGraph(AgentState, input_schema=AgentInputState)
+    builder.add_node("clarify_with_user", clarify_with_user)
+    builder.add_node("write_research_brief", write_research_brief)
+    builder.add_node("supervisor_subgraph", supervisor_agent)
+    builder.add_node("final_report_generation", final_report_generation)
+
+    builder.add_edge(START, "clarify_with_user")
+    builder.add_edge("write_research_brief", "supervisor_subgraph")
+    builder.add_edge("supervisor_subgraph", "final_report_generation")
+    builder.add_edge("final_report_generation", END)
+
+    return builder.compile(checkpointer=checkpointer)
+
+
+agent = build_full_graph()

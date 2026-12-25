@@ -1,198 +1,189 @@
-
-"""User Clarification and Research Brief Generation.
+"""User clarification and research brief generation.
 
 This module implements the scoping phase of the research workflow, where we:
-1. Assess if the user's request needs clarification
-2. Generate a detailed research brief from the conversation
+1. Assess whether the user's request is empty, ambiguous, or ready for research.
+2. Generate a detailed research brief from the conversation history.
 
-The workflow uses structured output to make deterministic decisions about
-whether sufficient context exists to proceed with research.
+Structured outputs make routing decisions deterministic, with safe JSON
+fallback parsing when a provider returns unstructured text.
 """
 
-from datetime import datetime
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from langchain_core.messages import AIMessage, HumanMessage, get_buffer_string
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 from typing_extensions import Literal
 
-from langchain.chat_models import init_chat_model
-from langchain_core.messages import HumanMessage, AIMessage, get_buffer_string
-from langgraph.graph import StateGraph, START, END
-from langgraph.types import Command
-
-from deep_research_from_scratch.prompts import clarify_with_user_instructions, transform_messages_into_research_topic_prompt
-from deep_research_from_scratch.state_scope import AgentState, ClarifyWithUser, ResearchQuestion, AgentInputState
-
-# ===== UTILITY FUNCTIONS =====
-
-def get_today_str() -> str:
-    """Get current date in a human-readable format."""
-    return datetime.now().strftime("%a %b %-d, %Y")
-
-# ===== CONFIGURATION =====
-
-# Initialize model - Primary: Google Gemini | Alternatives: "openai:gpt-4.1", "anthropic:claude-sonnet-4-20250514"
-
-model = init_chat_model(
-    model="gemini-3.1-flash-lite",
-    model_provider="google_genai",
-    temperature=0.0
+from deep_research_from_scratch.config import ResearchConfig, get_chat_model
+from deep_research_from_scratch.prompts import (
+    clarify_with_user_instructions,
+    transform_messages_into_research_topic_prompt,
 )
+from deep_research_from_scratch.state_scope import (
+    AgentInputState,
+    AgentState,
+    ClarifyWithUser,
+    ResearchQuestion,
+)
+from deep_research_from_scratch.utils import extract_text_content, get_today_str
+
+logger = logging.getLogger(__name__)
+
+# Optional module-level model override (lazy-initialized when None; patchable in tests).
+model: Any = None
+
+
+def _get_model() -> Any:
+    """Return the scoping model, initializing lazily from config."""
+    global model
+    if model is None:
+        cfg = ResearchConfig.from_env()
+        model = get_chat_model(cfg.default_model)
+    return model
+
+
+def _parse_json_object(content: Any) -> dict[str, Any] | None:
+    """Extract and decode the first JSON object found in LLM output."""
+    text = extract_text_content(content)
+    if "{" not in text or "}" not in text:
+        return None
+    json_str = text[text.find("{") : text.rfind("}") + 1]
+    data = json.loads(json_str)
+    return data if isinstance(data, dict) else None
+
+
+def _has_user_content(messages: list[Any]) -> bool:
+    """Return True if message history contains any non-whitespace content."""
+    return any(extract_text_content(getattr(m, "content", "")).strip() for m in messages)
+
 
 # ===== WORKFLOW NODES =====
 
-def clarify_with_user(state: AgentState) -> Command[Literal["write_research_brief", "__end__"]]:
-    """
-    Determine if the user's request contains sufficient information to proceed with research.
 
-    Uses structured output to make deterministic decisions and avoid hallucination.
-    Routes to either research brief generation or ends with a clarification question.
-    """
-    import json
-    # Set up structured output model
-    structured_output_model = model.with_structured_output(ClarifyWithUser)
+def clarify_with_user(
+    state: AgentState,
+) -> Command[Literal["write_research_brief", "__end__"]]:
+    """Determine if the user's request contains sufficient detail to start research.
 
+    Uses structured output to make deterministic decisions and routes either to
+    research brief generation or back to the user with a clarifying question.
+    """
+    messages = list(state.get("messages", []))
+    if not _has_user_content(messages):
+        return Command(
+            goto="__end__",
+            update={
+                "messages": [
+                    AIMessage(
+                        content=(
+                            "Please provide a research topic or question so I can "
+                            "scope and begin your research."
+                        )
+                    )
+                ]
+            },
+        )
+
+    active_model = _get_model()
     prompt_content = clarify_with_user_instructions.format(
-        messages=get_buffer_string(messages=state["messages"]), 
-        date=get_today_str()
+        messages=get_buffer_string(messages=messages),
+        date=get_today_str(),
     )
 
-    # Invoke the model with clarification instructions
+    response: ClarifyWithUser | None = None
     try:
-        response = structured_output_model.invoke([
-            HumanMessage(content=prompt_content)
-        ])
-    except Exception:
-        response = None
+        structured_output_model = active_model.with_structured_output(ClarifyWithUser)
+        response = structured_output_model.invoke([HumanMessage(content=prompt_content)])
+    except Exception as exc:
+        logger.warning("Structured clarification failed; attempting JSON fallback: %s", exc)
 
-    # Fallback to manual JSON parsing if Pydantic parsing fails/returns None
     if response is None:
         try:
-            raw_response = model.invoke([
-                HumanMessage(content=prompt_content)
-            ])
-            content = raw_response.content
-            if isinstance(content, list):
-                parts = []
-                for part in content:
-                    if isinstance(part, str):
-                        parts.append(part)
-                    elif hasattr(part, "text"):
-                        parts.append(part.text)
-                    elif isinstance(part, dict) and "text" in part:
-                        parts.append(part["text"])
-                    elif hasattr(part, "get"):
-                        parts.append(part.get("text", ""))
-                content = "".join(parts)
-            if isinstance(content, str) and "{" in content:
-                json_str = content[content.find("{"):content.rfind("}")+1]
-                data = json.loads(json_str)
+            raw_response = active_model.invoke([HumanMessage(content=prompt_content)])
+            data = _parse_json_object(raw_response.content)
+            if data is not None:
                 response = ClarifyWithUser(
-                    need_clarification=data.get("need_clarification", True),
-                    question=data.get("question", "Could you please clarify your request?"),
-                    verification=data.get("verification", "")
+                    need_clarification=bool(data.get("need_clarification", True)),
+                    question=str(
+                        data.get("question", "Could you please clarify your request?")
+                    ),
+                    verification=str(data.get("verification", "")),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.exception("JSON fallback clarification failed: %s", exc)
 
-    # Ultimate safe fallback
     if response is None:
-        import traceback
-        tb = traceback.format_exc()
-        # Clean up traceback to make it fit in standard string format
-        tb_clean = tb.replace('\n', ' | ').replace('"', "'")
-        error_msg = f"Could you please provide more details about your research request? (Diagnostic Error: {tb_clean[-200:]})"
         response = ClarifyWithUser(
             need_clarification=True,
-            question=error_msg,
-            verification=""
+            question=(
+                "Could you please provide a bit more detail about your research "
+                "topic, scope, and desired output format?"
+            ),
+            verification="",
         )
 
-    # Route based on clarification need
     if response.need_clarification:
         return Command(
-            goto=END, 
-            update={"messages": [AIMessage(content=response.question)]}
+            goto="__end__",
+            update={"messages": [AIMessage(content=response.question)]},
         )
-    else:
-        return Command(
-            goto="write_research_brief", 
-            update={"messages": [AIMessage(content=response.verification)]}
-        )
-
-def write_research_brief(state: AgentState):
-    """
-    Transform the conversation history into a comprehensive research brief.
-
-    Uses structured output to ensure the brief follows the required format
-    and contains all necessary details for effective research.
-    """
-    import json
-    # Set up structured output model
-    structured_output_model = model.with_structured_output(ResearchQuestion)
-
-    prompt_content = transform_messages_into_research_topic_prompt.format(
-        messages=get_buffer_string(state.get("messages", [])),
-        date=get_today_str()
+    return Command(
+        goto="write_research_brief",
+        update={"messages": [AIMessage(content=response.verification)]},
     )
 
-    # Generate research brief from conversation history
-    try:
-        response = structured_output_model.invoke([
-            HumanMessage(content=prompt_content)
-        ])
-    except Exception:
-        response = None
 
-    # Fallback to manual JSON parsing if Pydantic parsing fails/returns None
+def write_research_brief(state: AgentState) -> dict[str, Any]:
+    """Transform the conversation history into a comprehensive research brief.
+
+    Uses structured output with a JSON fallback to guarantee a brief is produced.
+    """
+    messages = list(state.get("messages", []))
+    active_model = _get_model()
+    prompt_content = transform_messages_into_research_topic_prompt.format(
+        messages=get_buffer_string(messages),
+        date=get_today_str(),
+    )
+
+    response: ResearchQuestion | None = None
+    try:
+        structured_output_model = active_model.with_structured_output(ResearchQuestion)
+        response = structured_output_model.invoke([HumanMessage(content=prompt_content)])
+    except Exception as exc:
+        logger.warning("Structured brief generation failed; attempting JSON fallback: %s", exc)
+
     if response is None:
         try:
-            raw_response = model.invoke([
-                HumanMessage(content=prompt_content)
-            ])
-            content = raw_response.content
-            if isinstance(content, list):
-                parts = []
-                for part in content:
-                    if isinstance(part, str):
-                        parts.append(part)
-                    elif hasattr(part, "text"):
-                        parts.append(part.text)
-                    elif isinstance(part, dict) and "text" in part:
-                        parts.append(part["text"])
-                    elif hasattr(part, "get"):
-                        parts.append(part.get("text", ""))
-                content = "".join(parts)
-            if isinstance(content, str) and "{" in content:
-                json_str = content[content.find("{"):content.rfind("}")+1]
-                data = json.loads(json_str)
-                response = ResearchQuestion(
-                    research_brief=data.get("research_brief", "Research on requested topic")
-                )
-        except Exception:
-            pass
+            raw_response = active_model.invoke([HumanMessage(content=prompt_content)])
+            data = _parse_json_object(raw_response.content)
+            if data is not None and data.get("research_brief"):
+                response = ResearchQuestion(research_brief=str(data["research_brief"]))
+        except Exception as exc:
+            logger.exception("JSON fallback brief generation failed: %s", exc)
 
-    # Ultimate safe fallback
-    if response is None:
-        response = ResearchQuestion(
-            research_brief="Research on requested topic"
+    if response is None or not response.research_brief.strip():
+        fallback_topic = (
+            get_buffer_string(messages).strip() or "Research on requested topic"
         )
+        response = ResearchQuestion(research_brief=fallback_topic)
 
-    # Update state with generated research brief and pass it to the supervisor
     return {
         "research_brief": response.research_brief,
-        "supervisor_messages": [HumanMessage(content=f"{response.research_brief}.")]
+        "supervisor_messages": [HumanMessage(content=f"{response.research_brief}.")],
     }
+
 
 # ===== GRAPH CONSTRUCTION =====
 
-# Build the scoping workflow
 deep_researcher_builder = StateGraph(AgentState, input_schema=AgentInputState)
-
-# Add workflow nodes
 deep_researcher_builder.add_node("clarify_with_user", clarify_with_user)
 deep_researcher_builder.add_node("write_research_brief", write_research_brief)
-
-# Add workflow edges
 deep_researcher_builder.add_edge(START, "clarify_with_user")
 deep_researcher_builder.add_edge("write_research_brief", END)
 
-# Compile the workflow
 scope_research = deep_researcher_builder.compile()

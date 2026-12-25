@@ -1,83 +1,188 @@
-"""Research Utilities and Tools.
+"""Research utilities, search tools, and citation validation helpers.
 
-This module provides search and content processing utilities for the research agent,
-including web search capabilities and content summarization tools.
+This module provides cross-platform helpers, web search tools backed by Tavily
+with retry/backoff handling, content summarization, message text extraction,
+and citation verification utilities.
 """
 
+from __future__ import annotations
+
+import logging
 import os
 import platform
+import re
 import subprocess
-from pathlib import Path
+import time
 from datetime import datetime
+from pathlib import Path
+from typing import Any, Sequence
+
+from langchain_core.messages import HumanMessage
+from langchain_core.tools import InjectedToolArg, tool
+from tavily import TavilyClient
 from typing_extensions import Annotated, List, Literal
 
-from langchain.chat_models import init_chat_model
-from langchain_core.messages import HumanMessage
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import tool, InjectedToolArg
-from tavily import TavilyClient
-
-from deep_research_from_scratch.state_research import Summary
+from deep_research_from_scratch.config import (
+    ConfigurationError,
+    ResearchConfig,
+    get_chat_model,
+)
 from deep_research_from_scratch.prompts import summarize_webpage_prompt
+from deep_research_from_scratch.state_research import Summary
+
+logger = logging.getLogger(__name__)
+
+_URL_PATTERN = re.compile(r"https?://[^\s\)\]\>,\"']+")
+
+# Optional module-level caches for lazy initialization (monkeypatchable in tests).
+summarization_model: Any = None
+tavily_client: Any = None
+
 
 # ===== UTILITY FUNCTIONS =====
 
+
 def get_today_str() -> str:
-    """Get current date in a human-readable format."""
-    return datetime.now().strftime("%a %b %-d, %Y")
+    """Get current date in a cross-platform human-readable format."""
+    now = datetime.now()
+    return f"{now.strftime('%a %b')} {now.day}, {now.year}"
+
 
 def get_current_dir() -> Path:
     """Get the current directory of the module.
 
-    This function is compatible with Jupyter notebooks and regular Python scripts.
+    Compatible with both Jupyter notebooks and regular Python scripts.
 
     Returns:
-        Path object representing the current directory
+        Path object representing the current directory.
     """
     try:
         return Path(__file__).resolve().parent
-    except NameError:  # __file__ is not defined
+    except NameError:
         return Path.cwd()
+
 
 def convert_path_for_mcp(path: Path) -> str:
     """Convert a path to Windows format for MCP servers on WSL.
 
-    On WSL, MCP servers need to run with Windows Node.js which requires
-    Windows-style paths. This function converts WSL paths to Windows format.
-
     Args:
-        path: Path object to convert
+        path: Path object to convert.
 
     Returns:
-        String path in Windows format on WSL, unchanged otherwise
+        String path in Windows format on WSL, unchanged otherwise.
     """
     path_str = str(path)
 
-    # Check if we're on WSL - convert to Windows format
     if platform.system() == "Linux" and "microsoft" in platform.release().lower():
         try:
-            # Use wslpath to convert WSL path to Windows format
             result = subprocess.run(
                 ["wslpath", "-w", path_str],
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
             )
             return result.stdout.strip()
         except Exception:
-            # If conversion fails, return original path
+            logger.debug("Failed to convert WSL path %s; using original path.", path_str)
             return path_str
 
-    # Not on WSL, return path as-is
     return path_str
 
-# ===== CONFIGURATION =====
 
-# Primary: Google Gemini | Alternatives: "openai:gpt-4.1-mini", "anthropic:claude-haiku-3-5-20241022"
-summarization_model = init_chat_model(model="gemini-3.1-flash-lite", model_provider="google_genai", temperature=0.0)
-tavily_client = TavilyClient()
+def extract_text_content(content: Any) -> str:
+    """Normalize string or structured list-based LLM message content to plain text.
+
+    Args:
+        content: Message content (string, list of content blocks, dict, or object).
+
+    Returns:
+        Concatenated plain-text content string.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and "text" in part:
+                parts.append(str(part["text"]))
+            elif hasattr(part, "text"):
+                parts.append(str(part.text))
+            elif hasattr(part, "get"):
+                parts.append(str(part.get("text", "")))
+        return "".join(parts)
+    return str(content)
+
+
+def extract_urls(text: str) -> list[str]:
+    """Extract unique HTTP(S) URLs from text while preserving first-seen order."""
+    seen: set[str] = set()
+    urls: list[str] = []
+    for match in _URL_PATTERN.findall(text or ""):
+        cleaned = match.rstrip(".;:")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+    return urls
+
+
+def validate_citations(report_text: str, known_urls: Sequence[str]) -> dict[str, Any]:
+    """Validate URL citations in a generated report against known research sources.
+
+    Args:
+        report_text: Final markdown report content.
+        known_urls: URLs gathered during research tool execution.
+
+    Returns:
+        Dictionary containing cited_urls, verified_urls, unverified_urls,
+        has_sources_section, and verification_rate.
+    """
+    normalized_known = {u.rstrip(".;:/") for u in known_urls if u}
+    cited_urls = extract_urls(report_text)
+    verified = [u for u in cited_urls if u.rstrip(".;:/") in normalized_known]
+    unverified = [u for u in cited_urls if u.rstrip(".;:/") not in normalized_known]
+    has_sources = bool(re.search(r"(?im)^#{1,4}\s+sources\b", report_text or ""))
+    rate = len(verified) / len(cited_urls) if cited_urls else 1.0
+    return {
+        "cited_urls": cited_urls,
+        "verified_urls": verified,
+        "unverified_urls": unverified,
+        "has_sources_section": has_sources,
+        "verification_rate": round(rate, 4),
+    }
+
+
+# ===== LAZY CLIENT INITIALIZATION =====
+
+
+def get_summarization_model() -> Any:
+    """Return the configured summarization chat model, initializing lazily."""
+    global summarization_model
+    if summarization_model is None:
+        cfg = ResearchConfig.from_env()
+        summarization_model = get_chat_model(cfg.summarization_model)
+    return summarization_model
+
+
+def get_tavily_client() -> Any:
+    """Return a TavilyClient instance, validating TAVILY_API_KEY lazily."""
+    global tavily_client
+    if tavily_client is None:
+        api_key = os.getenv("TAVILY_API_KEY", "").strip()
+        if not api_key:
+            raise ConfigurationError(
+                "Missing API key: set TAVILY_API_KEY in your environment or .env file "
+                "to run web search."
+            )
+        tavily_client = TavilyClient(api_key=api_key)
+    return tavily_client
+
 
 # ===== SEARCH FUNCTIONS =====
+
 
 def tavily_search_multiple(
     search_queries: List[str],
@@ -85,132 +190,157 @@ def tavily_search_multiple(
     topic: Literal["general", "news", "finance"] = "general",
     include_raw_content: bool = True,
 ) -> List[dict]:
-    """Perform search using Tavily API for multiple queries.
+    """Perform search using Tavily API for multiple queries with retry logic.
 
     Args:
-        search_queries: List of search queries to execute
-        max_results: Maximum number of results per query
-        topic: Topic filter for search results
-        include_raw_content: Whether to include raw webpage content
+        search_queries: List of search queries to execute.
+        max_results: Maximum number of results per query.
+        topic: Topic filter for search results.
+        include_raw_content: Whether to include raw webpage content.
 
     Returns:
-        List of search result dictionaries
+        List of search result dictionaries.
     """
+    client = get_tavily_client()
+    cfg = ResearchConfig.from_env()
+    search_docs: list[dict] = []
 
-    # Execute searches sequentially. Note: yon can use AsyncTavilyClient to parallelize this step.
-    search_docs = []
     for query in search_queries:
-        result = tavily_client.search(
-            query,
-            max_results=max_results,
-            include_raw_content=include_raw_content,
-            topic=topic
-        )
-        search_docs.append(result)
+        last_error: Exception | None = None
+        for attempt in range(cfg.search_max_retries + 1):
+            try:
+                result = client.search(
+                    query,
+                    max_results=max_results,
+                    include_raw_content=include_raw_content,
+                    topic=topic,
+                )
+                search_docs.append(result)
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = exc
+                if attempt < cfg.search_max_retries:
+                    delay = cfg.search_retry_backoff_seconds * (2**attempt)
+                    logger.warning(
+                        "Tavily search failed for query=%r (attempt %d/%d): %s. Retrying in %.2fs.",
+                        query,
+                        attempt + 1,
+                        cfg.search_max_retries + 1,
+                        exc,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+        if last_error is not None:
+            logger.error(
+                "Tavily search exhausted retries for query=%r: %s",
+                query,
+                last_error,
+            )
+            raise last_error
 
     return search_docs
+
 
 def summarize_webpage_content(webpage_content: str) -> str:
     """Summarize webpage content using the configured summarization model.
 
     Args:
-        webpage_content: Raw webpage content to summarize
+        webpage_content: Raw webpage content to summarize.
 
     Returns:
-        Formatted summary with key excerpts
+        Formatted summary with key excerpts, or truncated raw content on error.
     """
     try:
-        # Set up structured output model for summarization
-        structured_model = summarization_model.with_structured_output(Summary)
-
-        # Generate summary
-        summary = structured_model.invoke([
-            HumanMessage(content=summarize_webpage_prompt.format(
-                webpage_content=webpage_content,
-                date=get_today_str()
-            ))
-        ])
-
-        # Format summary with clear structure
-        formatted_summary = (
+        model = get_summarization_model()
+        structured_model = model.with_structured_output(Summary)
+        summary = structured_model.invoke(
+            [
+                HumanMessage(
+                    content=summarize_webpage_prompt.format(
+                        webpage_content=webpage_content,
+                        date=get_today_str(),
+                    )
+                )
+            ]
+        )
+        return (
             f"<summary>\n{summary.summary}\n</summary>\n\n"
             f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
         )
-
-        return formatted_summary
-
-    except Exception as e:
-        print(f"Failed to summarize webpage: {str(e)}")
+    except Exception as exc:
+        logger.warning("Failed to summarize webpage content: %s", exc)
         return webpage_content[:1000] + "..." if len(webpage_content) > 1000 else webpage_content
+
 
 def deduplicate_search_results(search_results: List[dict]) -> dict:
     """Deduplicate search results by URL to avoid processing duplicate content.
 
     Args:
-        search_results: List of search result dictionaries
+        search_results: List of search result dictionaries.
 
     Returns:
-        Dictionary mapping URLs to unique results
+        Dictionary mapping URLs to unique results.
     """
-    unique_results = {}
-
+    unique_results: dict[str, dict] = {}
     for response in search_results:
-        for result in response['results']:
-            url = result['url']
-            if url not in unique_results:
+        for result in response.get("results", []):
+            url = result.get("url")
+            if url and url not in unique_results:
                 unique_results[url] = result
-
     return unique_results
 
+
 def process_search_results(unique_results: dict) -> dict:
-    """Process search results by summarizing content where available.
+    """Process search results by summarizing raw content where available.
 
     Args:
-        unique_results: Dictionary of unique search results
+        unique_results: Dictionary of unique search results.
 
     Returns:
-        Dictionary of processed results with summaries
+        Dictionary of processed results with summaries.
     """
-    summarized_results = {}
-
+    summarized_results: dict[str, dict[str, str]] = {}
     for url, result in unique_results.items():
-        # Use existing content if no raw content for summarization
         if not result.get("raw_content"):
-            content = result['content']
+            content = result.get("content", "")
         else:
-            # Summarize raw content for better processing
-            content = summarize_webpage_content(result['raw_content'])
+            content = summarize_webpage_content(result["raw_content"])
 
         summarized_results[url] = {
-            'title': result['title'],
-            'content': content
+            "title": result.get("title", url),
+            "content": content,
         }
-
     return summarized_results
+
 
 def format_search_output(summarized_results: dict) -> str:
     """Format search results into a well-structured string output.
 
     Args:
-        summarized_results: Dictionary of processed search results
+        summarized_results: Dictionary of processed search results.
 
     Returns:
-        Formatted string of search results with clear source separation
+        Formatted string of search results with clear source separation.
     """
     if not summarized_results:
-        return "No valid search results found. Please try different search queries or use a different search API."
+        return (
+            "No valid search results found. "
+            "Please try different search queries or use a different search API."
+        )
 
     formatted_output = "Search results: \n\n"
-
     for i, (url, result) in enumerate(summarized_results.items(), 1):
         formatted_output += f"\n\n--- SOURCE {i}: {result['title']} ---\n"
         formatted_output += f"URL: {url}\n\n"
         formatted_output += f"SUMMARY:\n{result['content']}\n\n"
         formatted_output += "-" * 80 + "\n"
-
     return formatted_output
 
+
 # ===== RESEARCH TOOLS =====
+
 
 @tool(parse_docstring=True)
 def tavily_search(
@@ -228,22 +358,16 @@ def tavily_search(
     Returns:
         Formatted string of search results with summaries
     """
-    # Execute search for single query
     search_results = tavily_search_multiple(
-        [query],  # Convert single query to list for the internal function
+        [query],
         max_results=max_results,
         topic=topic,
         include_raw_content=True,
     )
-
-    # Deduplicate results by URL to avoid processing duplicate content
     unique_results = deduplicate_search_results(search_results)
-
-    # Process results with summarization
     summarized_results = process_search_results(unique_results)
-
-    # Format output for consumption
     return format_search_output(summarized_results)
+
 
 @tool(parse_docstring=True)
 def think_tool(reflection: str) -> str:
