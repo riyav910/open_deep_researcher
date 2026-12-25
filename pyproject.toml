@@ -1,8 +1,19 @@
 [project]
 name = "deep_research_from_scratch"
 version = "0.1.0"
-description = "Build a deep research agent from scratch"
+description = "An extensible, multi-agent deep research framework built with LangGraph, featuring parallel research execution, iterative supervisor orchestration, source-grounded synthesis, and citation-backed report generation."
+readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = ["langgraph", "langchain", "multi-agent", "deep-research", "ai-agents", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "langgraph>=0.5.4",
     "langchain>=0.3.0",
@@ -20,8 +31,18 @@ dependencies = [
     "python-dotenv>=1.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/riyav910/open-deep-researcher"
+Repository = "https://github.com/riyav910/open-deep-researcher"
+Issues = "https://github.com/riyav910/open-deep-researcher/issues"
+
 [project.optional-dependencies]
-dev = ["mypy>=1.11.1", "ruff>=0.6.1"]
+dev = [
+    "mypy>=1.11.1",
+    "ruff>=0.6.1",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
 
 [build-system]
 requires = ["setuptools>=73.0.0", "wheel"]
@@ -55,10 +76,22 @@ lint.ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["D", "UP"]
+"tests/*" = ["D", "UP", "T201"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+ignore_missing_imports = true
+check_untyped_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
 
 [dependency-groups]
 dev = [
