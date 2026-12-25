@@ -1,0 +1,63 @@
+name: Bug report
+description: Report a reproducible bug in Open Deep Researcher
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please include enough detail so maintainers can reproduce it reliably.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and how it differs from expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, graph name, query, or minimal script to reproduce.
+      placeholder: |
+        1. Run `uv run langgraph dev --allow-blocking`
+        2. Select graph `research_agent_full`
+        3. Submit query "..."
+        4. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or traceback
+      description: Paste any logs or errors (please redact API keys and secrets!).
+      render: shell
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Scoping / Clarification (`research_agent_scope`)
+        - Web Researcher (`research_agent`)
+        - MCP Researcher (`research_agent_mcp`)
+        - Supervisor (`multi_agent_supervisor`)
+        - Full Workflow / Report (`research_agent_full`)
+        - Config / Provider Abstraction (`config.py`)
+        - Agent Chat UI (`agent-chat-ui`)
+        - Docker / Deployment
+        - Documentation
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, LLM provider/model, and run mode (local / Docker).
+      placeholder: "Windows 11, Python 3.11, google_genai:gemini-3.1-flash-lite, local uv"
+    validations:
+      required: true
