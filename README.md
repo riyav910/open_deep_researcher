@@ -6,8 +6,8 @@
 
 **An extensible, multi-agent deep research framework built with LangGraph, featuring parallel research execution, iterative supervisor orchestration, source-grounded synthesis, and citation-backed report generation.**
 
-[![CI](https://github.com/riyav910/open-deep-researcher/actions/workflows/ci.yml/badge.svg)](https://github.com/riyav910/open-deep-researcher/actions/workflows/ci.yml)
-[![Security](https://github.com/riyav910/open-deep-researcher/actions/workflows/security.yml/badge.svg)](https://github.com/riyav910/open-deep-researcher/actions/workflows/security.yml)
+[![CI](https://github.com/riyav910/open_deep_researcher/actions/workflows/ci.yml/badge.svg)](https://github.com/riyav910/open_deep_researcher/actions/workflows/ci.yml)
+[![Security](https://github.com/riyav910/open_deep_researcher/actions/workflows/security.yml/badge.svg)](https://github.com/riyav910/open_deep_researcher/actions/workflows/security.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![LangGraph](https://img.shields.io/badge/built%20with-LangGraph-1C3C3C)](https://github.com/langchain-ai/langgraph)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -89,8 +89,8 @@ For a detailed module-by-module walkthrough, see [README_WORKFLOW.md](README_WOR
 ### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/riyav910/open-deep-researcher.git
-cd open-deep-researcher
+git clone https://github.com/riyav910/open_deep_researcher.git
+cd open_deep_researcher
 uv sync --extra dev
 Copy-Item .env.example .env
 # Edit .env and add TAVILY_API_KEY and GOOGLE_API_KEY (or another provider key)
@@ -100,8 +100,8 @@ uv run langgraph dev --allow-blocking
 ### Linux & macOS
 
 ```bash
-git clone https://github.com/riyav910/open-deep-researcher.git
-cd open-deep-researcher
+git clone https://github.com/riyav910/open_deep_researcher.git
+cd open_deep_researcher
 uv sync --extra dev
 cp .env.example .env
 # Edit .env and add TAVILY_API_KEY and GOOGLE_API_KEY (or another provider key)
@@ -255,7 +255,7 @@ Starts the LangGraph API server, Nginx reverse proxy, and Next.js Agent Chat UI 
 ## Project Structure
 
 ```text
-open-deep-researcher/
+open_deep_researcher/
 ├── .github/
 │   ├── ISSUE_TEMPLATE/          # Bug report and feature request templates
 │   ├── workflows/               # CI (ci.yml) and security scans (security.yml)

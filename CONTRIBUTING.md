@@ -6,8 +6,8 @@ Thank you for your interest in contributing! Whether you're reporting a bug, imp
 
 1. Fork and clone the repository:
    ```bash
-   git clone https://github.com/<your-username>/open-deep-researcher.git
-   cd open-deep-researcher
+   git clone https://github.com/<your-username>/open_deep_researcher.git
+   cd open_deep_researcher
    ```
 2. Install dependencies (including dev tools for linting, type checking, and testing) using [uv](https://docs.astral.sh/uv/getting-started/installation/):
    ```bash
